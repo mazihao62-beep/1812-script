@@ -1,0 +1,376 @@
+--1812年战争塔防 脚本
+--作者:B站英吉利超入
+
+local CONFIG = {
+    MoneyHack = { Enabled = false, Amount = 999999, Interval = 2 },
+    UI = { ToggleKey = Enum.KeyCode.RightShift },
+}
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
+local CoreGui = game:GetService("CoreGui")
+local LocalPlayer = Players.LocalPlayer
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local IsMobile = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+
+local ESP_Connections = {}
+
+local function Log(m, l)
+    l = l or "INFO"
+    local t = l == "OK" and "[✓]" or l == "ERR" and "[✖]" or "[SCP]"
+    print(t, m)
+end
+
+-- 查找 DataManager（大厅和塔防内都能用）
+local function FindDataManager()
+    -- 先找 StarterPlayerScripts 中的 DataManager
+    local sps = LocalPlayer:FindFirstChild("PlayerScripts")
+    if sps then
+        local dm = sps:FindFirstChild("DataManager")
+        if dm then return dm end
+    end
+    -- 找 PlayerGui 中的 DataManager
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        for _, child in ipairs(pg:GetDescendants()) do
+            if child.Name == "DataManager" and child:IsA("ModuleScript") then
+                return child
+            end
+        end
+    end
+    -- 找 ReplicatedStorage 中的 DataManager
+    local rs = ReplicatedStorage
+    for _, child in ipairs(rs:GetDescendants()) do
+        if child.Name == "DataManager" and child:IsA("ModuleScript") then
+            return child
+        end
+    end
+    return nil
+end
+
+-- 查找 Cash 值对象
+local function FindCashValue()
+    -- 方法1: 从 leaderstats 找
+    local ls = LocalPlayer:FindFirstChild("leaderstats")
+    if ls then
+        local cash = ls:FindFirstChild("Cash") or ls:FindFirstChild("Money") or ls:FindFirstChild("Gold")
+        if cash and (cash:IsA("NumberValue") or cash:IsA("IntValue")) then
+            return cash
+        end
+    end
+    -- 方法2: 从 PlayerGui 下找 Cash 相关值
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        for _, child in ipairs(pg:GetDescendants()) do
+            if (child.Name == "Cash" or child.Name == "Money") and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                return child
+            end
+        end
+    end
+    -- 方法3: 从 Workspace 找 Cash 值对象
+    for _, child in ipairs(Workspace:GetDescendants()) do
+        if (child.Name == "Cash" or child.Name == "Money") and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+            return child
+        end
+    end
+    return nil
+end
+
+-- 获取当前现金
+local function GetCurrentCash()
+    local cashVal = FindCashValue()
+    if cashVal then return cashVal.Value end
+    -- 后备：从属性读取
+    local attr = LocalPlayer:GetAttribute("Cash") or LocalPlayer:GetAttribute("Money")
+    return attr or 0
+end
+
+-- 修改金钱（核心）
+local function SetCash(amount)
+    local success = false
+    
+    -- 方法1: 直接修改 NumberValue/IntValue
+    local cashVal = FindCashValue()
+    if cashVal then
+        pcall(function() cashVal.Value = amount end)
+        Log("已修改 " .. cashVal.Name .. " = " .. tostring(amount), "OK")
+        success = true
+    end
+    
+    -- 方法2: 修改 DataManager 中的 Cash 值
+    local dm = FindDataManager()
+    if dm then
+        pcall(function()
+            -- 尝试直接访问模块内部变量
+            for _, child in ipairs(dm:GetDescendants()) do
+                if child.Name == "Cash" and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                    child.Value = amount
+                    success = true
+                end
+            end
+            -- 通过 require 获取模块并修改
+            local ok, mod = pcall(require, dm)
+            if ok and mod then
+                if mod.Cash then mod.Cash = amount; success = true end
+                if mod.SetCash then mod.SetCash(amount); success = true end
+            end
+        end)
+    end
+    
+    -- 方法3: 修改 leaderstats
+    local ls = LocalPlayer:FindFirstChild("leaderstats")
+    if ls then
+        for _, child in ipairs(ls:GetChildren()) do
+            if (child:IsA("NumberValue") or child:IsA("IntValue")) and child.Name ~= "Level" then
+                pcall(function() child.Value = amount end)
+                success = true
+            end
+        end
+    end
+    
+    -- 方法4: 设置属性
+    pcall(function()
+        LocalPlayer:SetAttribute("Cash", amount)
+        LocalPlayer:SetAttribute("Money", amount)
+    end)
+    
+    -- 方法5: 触发 CashChanged 事件让UI更新
+    local nukeRemotes = ReplicatedStorage:FindFirstChild("NukeRemotes")
+    if nukeRemotes then
+        local cashChanged = nukeRemotes:FindFirstChild("CashChanged") or nukeRemotes:FindFirstChild("IncomePopup")
+        if cashChanged then
+            pcall(function() cashChanged:FireServer(amount) end)
+        end
+    end
+    
+    -- 方法6: 直接找 PlayerGui 中的 Cash 文本并修改（UI层）
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        for _, label in ipairs(pg:GetDescendants()) do
+            if label:IsA("TextLabel") and (label.Name == "Cash" or label.Name == "MoneyLabel" or label.Name == "CashText") then
+                pcall(function() label.Text = tostring(amount) end)
+            end
+        end
+    end
+    
+    return success
+end
+
+local function SetupMobile()
+    if not IsMobile then return end
+    local MenuBtn = Instance.new("TextButton")
+    MenuBtn.Name = "TDMenu"; MenuBtn.Size = UDim2.new(0, 50, 0, 50)
+    MenuBtn.Position = UDim2.new(0.95, -55, 0.05, 5)
+    MenuBtn.BackgroundColor3 = Color3.fromRGB(30, 30, 40); MenuBtn.BackgroundTransparency = 0.15
+    MenuBtn.BorderSizePixel = 0; MenuBtn.Text = "⚙"; MenuBtn.TextColor3 = Color3.fromRGB(50, 200, 255)
+    MenuBtn.TextSize = 24; MenuBtn.Font = Enum.Font.GothamBold; MenuBtn.Active = true; MenuBtn.Draggable = true
+    MenuBtn.Parent = CoreGui
+    Instance.new("UICorner", MenuBtn).CornerRadius = UDim.new(0, 12)
+    local bs = Instance.new("UIStroke", MenuBtn); bs.Color = Color3.fromRGB(50, 200, 255); bs.Thickness = 1.5
+    MenuBtn.MouseButton1Click:Connect(function()
+        local sg = CoreGui:FindFirstChild("TDMoneyUI")
+        if sg then local m = sg:FindFirstChild("MainFrame")
+            if m then m.Visible = not m.Visible end end
+    end)
+    table.insert(ESP_Connections, MenuBtn)
+end
+local function Notify(title, text, dur)
+    dur = dur or 2; Log(title, "OK")
+    local n = Instance.new("Frame"); n.Size = UDim2.new(0, 220, 0, 60); n.Position = UDim2.new(1, 10, 1, -10)
+    n.AnchorPoint = Vector2.new(1,1); n.BackgroundColor3 = Color3.fromRGB(30,30,30); n.BackgroundTransparency = 0.1
+    n.BorderSizePixel = 0; n.Parent = CoreGui
+    Instance.new("UICorner", n).CornerRadius = UDim.new(0, 8)
+    local s = Instance.new("UIStroke", n); s.Thickness = 1.5; s.Color = Color3.fromRGB(100,200,100)
+    local tl = Instance.new("TextLabel", n); tl.Size = UDim2.new(1,-16,0,20); tl.Position = UDim2.new(0,8,0,6)
+    tl.BackgroundTransparency = 1; tl.Font = Enum.Font.SourceSansBold; tl.TextSize = 14
+    tl.TextColor3 = Color3.new(1,1,1); tl.TextXAlignment = Enum.TextXAlignment.Left; tl.Text = title
+    local cl = Instance.new("TextLabel", n); cl.Size = UDim2.new(1,-16,0,18); cl.Position = UDim2.new(0,8,0,30)
+    cl.BackgroundTransparency = 1; cl.Font = Enum.Font.SourceSans; cl.TextSize = 13
+    cl.TextColor3 = Color3.fromRGB(220,220,220); cl.TextXAlignment = Enum.TextXAlignment.Left; cl.Text = text
+    n.Position = UDim2.new(1, 240, 1, -10)
+    TweenService:Create(n, TweenInfo.new(0.3), { Position = UDim2.new(1, -230, 1, -10) }):Play()
+    task.delay(dur, function()
+        if not n.Parent then return end
+        local ot = TweenService:Create(n, TweenInfo.new(0.3), { Position = UDim2.new(1, 240, 1, -10) })
+        ot:Play(); ot.Completed:Connect(function() pcall(function() n:Destroy() end) end)
+    end)
+end
+-- ===== UI =====
+local function CreateUI()
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "TDMoneyUI"; sg.ResetOnSpawn = false; sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; sg.Parent = CoreGui
+
+    local mf = Instance.new("Frame"); mf.Name = "MainFrame"
+    mf.Size = UDim2.new(0, 300, 0, 300); mf.Position = UDim2.new(0.5, -150, 0.4, -150)
+    mf.BackgroundColor3 = Color3.fromRGB(25,25,25); mf.BackgroundTransparency = 0.05
+    mf.BorderSizePixel = 0; mf.Active = true; mf.Draggable = true; mf.Parent = sg
+    Instance.new("UICorner", mf).CornerRadius = UDim.new(0, 10)
+    local ms = Instance.new("UIStroke", mf); ms.Thickness = 2; ms.Color = Color3.fromRGB(255,100,100)
+
+    local tb = Instance.new("Frame", mf); tb.Size = UDim2.new(1,0,0,32)
+    tb.BackgroundColor3 = Color3.fromRGB(45,45,45); tb.BorderSizePixel = 0
+    Instance.new("UICorner", tb).CornerRadius = UDim.new(0, 10)
+    local tl = Instance.new("TextLabel", tb); tl.Size = UDim2.new(1,-70,1,0); tl.Position = UDim2.new(0,12,0,0)
+    tl.BackgroundTransparency = 1; tl.Font = Enum.Font.SourceSansBold; tl.TextSize = 16
+    tl.TextColor3 = Color3.new(1,1,1); tl.TextXAlignment = Enum.TextXAlignment.Left
+    tl.Text = "1812年战争塔防    作者:B站英吉利超入"
+
+    local minb = Instance.new("TextButton", tb); minb.Size = UDim2.new(0,24,0,24); minb.Position = UDim2.new(1,-56,0,4)
+    minb.Text = "—"; minb.Font = Enum.Font.SourceSansBold; minb.TextSize = 14; minb.TextColor3 = Color3.new(1,1,1)
+    minb.BackgroundColor3 = Color3.fromRGB(100,100,100); minb.BorderSizePixel = 0
+    Instance.new("UICorner", minb).CornerRadius = UDim.new(0, 4)
+
+    local closeb = Instance.new("TextButton", tb); closeb.Size = UDim2.new(0,24,0,24); closeb.Position = UDim2.new(1,-28,0,4)
+    closeb.Text = "✕"; closeb.Font = Enum.Font.SourceSansBold; closeb.TextSize = 14; closeb.TextColor3 = Color3.new(1,1,1)
+    closeb.BackgroundColor3 = Color3.fromRGB(200,80,80); closeb.BorderSizePixel = 0
+    Instance.new("UICorner", closeb).CornerRadius = UDim.new(0, 4)
+
+    local cf = Instance.new("Frame", mf); cf.Size = UDim2.new(1,-24,1,-44); cf.Position = UDim2.new(0,12,0,38)
+    cf.BackgroundTransparency = 1
+    local ll = Instance.new("UIListLayout", cf); ll.Padding = UDim.new(0, 6)
+
+    local function MkBtn(text, isOn)
+        local b = Instance.new("TextButton"); b.Size = UDim2.new(1,0,0,36); b.Text = text
+        b.BackgroundColor3 = isOn and Color3.fromRGB(60,160,60) or Color3.fromRGB(120,60,60)
+        b.TextColor3 = Color3.new(1,1,1); b.Font = Enum.Font.SourceSansBold; b.TextSize = 16; b.Parent = cf
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8); return b
+    end
+    local function MkSlider(title, min, max, def)
+        local f = Instance.new("Frame"); f.Size = UDim2.new(1,0,0,36); f.BackgroundTransparency = 1; f.Parent = cf
+        local lb = Instance.new("TextLabel", f); lb.Size = UDim2.new(0.6,-10,0,16); lb.BackgroundTransparency = 1
+        lb.Font = Enum.Font.SourceSans; lb.TextSize = 13; lb.TextColor3 = Color3.new(1,1,1)
+        lb.TextXAlignment = Enum.TextXAlignment.Left; lb.Text = title..": "..def
+        local inp = Instance.new("TextBox", f); inp.Size = UDim2.new(0.35,-5,0,20); inp.Position = UDim2.new(0.65,0,0,0)
+        inp.Text = tostring(def); inp.BackgroundColor3 = Color3.fromRGB(50,50,50); inp.TextColor3 = Color3.new(1,1,1)
+        inp.Font = Enum.Font.SourceSans; inp.TextSize = 13; inp.ClearTextOnFocus = false
+        Instance.new("UICorner", inp).CornerRadius = UDim.new(0, 4)
+        return {G=function() return tonumber(inp.Text) or def end, S=function(v) inp.Text=tostring(v); lb.Text=title..": "..v end, I=inp}
+    end
+
+    -- 当前金钱显示
+    local cashLabel = Instance.new("TextLabel")
+    cashLabel.Size = UDim2.new(1, 0, 0, 36)
+    cashLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+    cashLabel.Text = "当前金钱: 0"
+    cashLabel.TextColor3 = Color3.fromRGB(255, 200, 50)
+    cashLabel.TextSize = 20
+    cashLabel.Font = Enum.Font.GothamBold
+    cashLabel.Parent = cf
+    Instance.new("UICorner", cashLabel).CornerRadius = UDim.new(0, 8)
+
+    -- 修改金钱开关
+    local moneyBt = MkBtn("修改金钱（关闭）", false)
+    moneyBt.MouseButton1Click:Connect(function()
+        CONFIG.MoneyHack.Enabled = not CONFIG.MoneyHack.Enabled; local s = CONFIG.MoneyHack.Enabled
+        moneyBt.Text = s and "修改金钱（开启）" or "修改金钱（关闭）"
+        moneyBt.BackgroundColor3 = s and Color3.fromRGB(60,160,60) or Color3.fromRGB(120,60,60)
+        if s then
+            -- 开启时立即执行一次
+            SetCash(CONFIG.MoneyHack.Amount)
+        end
+    end)
+
+    -- 金额输入
+    local amountSlider = MkSlider("金额", 1000, 99999999, CONFIG.MoneyHack.Amount)
+    amountSlider.I.FocusLost:Connect(function(e)
+        if e then
+            local v = math.clamp(tonumber(amountSlider.I.Text) or CONFIG.MoneyHack.Amount, 1000, 99999999)
+            CONFIG.MoneyHack.Amount = v; amountSlider.S(v)
+            if CONFIG.MoneyHack.Enabled then
+                SetCash(v)
+            end
+        end
+    end)
+
+    -- 间隔
+    local intervalSlider = MkSlider("间隔秒数", 0.5, 10, CONFIG.MoneyHack.Interval)
+    intervalSlider.I.FocusLost:Connect(function(e)
+        if e then
+            local v = math.clamp(tonumber(intervalSlider.I.Text) or CONFIG.MoneyHack.Interval, 0.5, 10)
+            CONFIG.MoneyHack.Interval = v; intervalSlider.S(v)
+        end
+    end)
+
+    -- 手动执行按钮
+    local execBt = MkBtn("立即执行一次", true)
+    execBt.MouseButton1Click:Connect(function()
+        local ok = SetCash(CONFIG.MoneyHack.Amount)
+        if ok then
+            Notify("金钱已修改", "金额: " .. tostring(CONFIG.MoneyHack.Amount), 2)
+        else
+            Notify("修改失败", "尝试了多种方法", 3)
+        end
+    end)
+
+    -- 更新当前金钱显示
+    RunService.Heartbeat:Connect(function()
+        local cash = GetCurrentCash()
+        cashLabel.Text = "当前金钱: " .. tostring(cash)
+    end)
+
+    -- 悬浮窗
+    local ff = Instance.new("TextButton", sg); ff.Name = "FloatFrame"
+    ff.Size = UDim2.new(0, 200, 0, 30); ff.Position = UDim2.new(0.5, -100, 0, 10)
+    ff.BackgroundColor3 = Color3.fromRGB(35,35,35); ff.BackgroundTransparency = 0.1
+    ff.BorderSizePixel = 0; ff.Visible = false; ff.Active = true; ff.Draggable = true
+    ff.Text = ""; ff.Font = Enum.Font.SourceSans; ff.TextSize = 1
+    Instance.new("UICorner", ff).CornerRadius = UDim.new(0, 15)
+    local ffs = Instance.new("UIStroke", ff); ffs.Thickness = 1.5; ffs.Color = Color3.fromRGB(255,100,100)
+    local fl = Instance.new("TextLabel", ff); fl.Size = UDim2.new(1,0,1,0); fl.BackgroundTransparency = 1
+    fl.Font = Enum.Font.SourceSansBold; fl.TextSize = 14; fl.TextColor3 = Color3.new(1,1,1)
+    fl.Text = "1812塔防脚本运行中"; fl.TextXAlignment = Enum.TextXAlignment.Center; fl.TextScaled = true
+
+    ff.MouseButton1Click:Connect(function() mf.Visible = true; ff.Visible = false end)
+    minb.MouseButton1Click:Connect(function() mf.Visible = false; ff.Visible = true end)
+    closeb.MouseButton1Click:Connect(function() mf.Visible = false; ff.Visible = false; Notify("脚本运行中", "按⚙按钮可重新打开面板", 2) end)
+
+    RunService.Heartbeat:Connect(function()
+        local h = (tick() * 0.5) % 1; local c = Color3.fromHSV(h, 1, 1)
+        pcall(function() ms.Color = c; if ffs and ffs.Parent then ffs.Color = c end end)
+    end)
+
+    return mf
+end
+
+-- ===== 清理 =====
+local function Clean()
+    for _, c in ipairs(ESP_Connections) do
+        if typeof(c) == "RBXScriptConnection" then pcall(function() c:Disconnect() end)
+        elseif typeof(c) == "Instance" then pcall(function() c:Destroy() end) end
+    end; ESP_Connections = {}
+    pcall(function() local s = CoreGui:FindFirstChild("TDMoneyUI"); if s then s:Destroy() end end)
+end
+
+-- ===== 启动 =====
+CreateUI()
+if IsMobile then SetupMobile() end
+
+table.insert(ESP_Connections, UserInputService.InputBegan:Connect(function(inp, gp)
+    if gp then return end
+    if inp.KeyCode == CONFIG.UI.ToggleKey then
+        local s = CoreGui:FindFirstChild("TDMoneyUI")
+        if s then local m = s:FindFirstChild("MainFrame"); local f = s:FindFirstChild("FloatFrame")
+            if m then local v = not m.Visible; m.Visible = v; if f then f.Visible = not v end end end
+    end
+end))
+
+table.insert(ESP_Connections, LocalPlayer.OnTeleport:Connect(function(s)
+    if s == Enum.TeleportState.Leaving then Clean() end
+end))
+
+Log("1812年战争塔防脚本已启动", "OK")
+Notify("1812塔防", "已加载 | 作者:B站英吉利超入", 3)
+
+-- 定时修改金钱（循环）
+RunService.Heartbeat:Connect(function()
+    if not CONFIG.MoneyHack.Enabled then return end
+    -- 每 interval 秒执行一次
+    local now = tick()
+    if not CONFIG.MoneyHack._lastTime then CONFIG.MoneyHack._lastTime = now end
+    if now - CONFIG.MoneyHack._lastTime < CONFIG.MoneyHack.Interval then return end
+    CONFIG.MoneyHack._lastTime = now
+    pcall(function() SetCash(CONFIG.MoneyHack.Amount) end)
+end)
